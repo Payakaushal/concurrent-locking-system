@@ -1,0 +1,236 @@
+// app.js
+const express = require("express");
+const { Mutex } = require("async-mutex"); // npm install async-mutex
+const { v4: uuidv4 } = require("uuid");    // npm install uuid
+const bodyParser = require("body-parser");
+
+const app = express();
+app.use(bodyParser.json());
+
+const PORT = process.env.PORT || 3000;
+
+// Configuration
+const LOCK_TTL_MS = 30_000; // 30 seconds hold by default
+
+// Seat states: "available", "held", "booked"
+class Seat {
+  constructor(id) {
+    this.id = id;
+    this.status = "available";
+    this.lockId = null;       // id of current lock
+    this.lockExpiresAt = null;
+    this.bookingInfo = null;  // when booked: { customerName, bookedAt, ... }
+  }
+}
+
+// In-memory seats (example: 5x5 hall = 25 seats)
+const ROWS = 5, COLS = 5;
+const seats = new Map(); // seatId -> Seat
+const seatMutexes = new Map(); // seatId -> Mutex
+
+for (let r = 1; r <= ROWS; r++) {
+  for (let c = 1; c <= COLS; c++) {
+    const seatId = `R${r}C${c}`;
+    seats.set(seatId, new Seat(seatId));
+    seatMutexes.set(seatId, new Mutex());
+  }
+}
+
+// Helper: schedule TTL expiry cleanup
+function scheduleLockExpiry(seatId, lockId, ttlMs) {
+  setTimeout(() => {
+    const seat = seats.get(seatId);
+    if (!seat) return;
+    // Only release if lockId still matches and has expired
+    if (seat.status === "held" && seat.lockId === lockId && Date.now() >= seat.lockExpiresAt) {
+      seat.status = "available";
+      seat.lockId = null;
+      seat.lockExpiresAt = null;
+      // console.log(`Lock ${lockId} on ${seatId} expired and released`);
+    }
+  }, ttlMs + 50); // small buffer
+}
+
+// API routes
+
+// GET /seats -> list all seats with status
+app.get("/seats", (req, res) => {
+  const list = Array.from(seats.values()).map(s => ({
+    id: s.id,
+    status: s.status,
+    lockId: s.status === "held" ? s.lockId : undefined,
+    lockExpiresAt: s.status === "held" ? s.lockExpiresAt : undefined,
+    bookingInfo: s.status === "booked" ? s.bookingInfo : undefined
+  }));
+  res.json(list);
+});
+
+// GET /seats/:id -> single seat
+app.get("/seats/:id", (req, res) => {
+  const seat = seats.get(req.params.id);
+  if (!seat) return res.status(404).json({ message: "Seat not found" });
+  res.json({
+    id: seat.id,
+    status: seat.status,
+    lockId: seat.status === "held" ? seat.lockId : undefined,
+    lockExpiresAt: seat.status === "held" ? seat.lockExpiresAt : undefined,
+    bookingInfo: seat.status === "booked" ? seat.bookingInfo : undefined
+  });
+});
+
+// POST /seats/:id/hold  -> acquire a lock (hold) on a seat
+// body: { ttlMs?: number }  (optional)
+app.post("/seats/:id/hold", async (req, res) => {
+  const seatId = req.params.id;
+  const seat = seats.get(seatId);
+  if (!seat) return res.status(404).json({ message: "Seat not found" });
+
+  const mutex = seatMutexes.get(seatId);
+  const ttl = typeof req.body.ttlMs === "number" ? req.body.ttlMs : LOCK_TTL_MS;
+
+  await mutex.runExclusive(async () => {
+    // If seat is available -> create hold
+    if (seat.status === "available") {
+      const lockId = uuidv4();
+      seat.status = "held";
+      seat.lockId = lockId;
+      seat.lockExpiresAt = Date.now() + ttl;
+      scheduleLockExpiry(seatId, lockId, ttl);
+      res.status(200).json({
+        message: "Seat held",
+        seatId,
+        lockId,
+        expiresAt: seat.lockExpiresAt
+      });
+      return;
+    }
+
+    // If seat is held but expired -> treat as available (release and re-hold)
+    if (seat.status === "held" && Date.now() >= seat.lockExpiresAt) {
+      // release old
+      seat.status = "available";
+      seat.lockId = null;
+      seat.lockExpiresAt = null;
+      // now create new hold
+      const lockId = uuidv4();
+      seat.status = "held";
+      seat.lockId = lockId;
+      seat.lockExpiresAt = Date.now() + ttl;
+      scheduleLockExpiry(seatId, lockId, ttl);
+      res.status(200).json({
+        message: "Seat held (previous hold had expired)",
+        seatId,
+        lockId,
+        expiresAt: seat.lockExpiresAt
+      });
+      return;
+    }
+
+    // If seat is already held (and not expired) or booked => cannot hold
+    if (seat.status === "held") {
+      return res.status(409).json({ message: "Seat is currently held by another user", seatId, lockId: seat.lockId, expiresAt: seat.lockExpiresAt });
+    }
+    if (seat.status === "booked") {
+      return res.status(409).json({ message: "Seat already booked", seatId });
+    }
+  }).catch(err => {
+    console.error("Mutex error on hold:", err);
+    res.status(500).json({ message: "Internal error" });
+  });
+});
+
+// POST /seats/:id/confirm  -> confirm booking (requires lockId)
+// body: { lockId: string, customerName?: string }
+app.post("/seats/:id/confirm", async (req, res) => {
+  const seatId = req.params.id;
+  const { lockId, customerName } = req.body;
+  if (!lockId) return res.status(400).json({ message: "lockId is required" });
+
+  const seat = seats.get(seatId);
+  if (!seat) return res.status(404).json({ message: "Seat not found" });
+
+  const mutex = seatMutexes.get(seatId);
+
+  await mutex.runExclusive(async () => {
+    if (seat.status === "available") {
+      return res.status(409).json({ message: "Seat is not held; cannot confirm", seatId });
+    }
+
+    if (seat.status === "held") {
+      // check lock match and not expired
+      if (seat.lockId !== lockId) {
+        return res.status(403).json({ message: "Invalid lockId for this seat", seatId });
+      }
+      if (Date.now() >= seat.lockExpiresAt) {
+        // release and tell client
+        seat.status = "available";
+        seat.lockId = null;
+        seat.lockExpiresAt = null;
+        return res.status(410).json({ message: "Lock expired; cannot confirm", seatId });
+      }
+
+      // convert hold -> booked
+      seat.status = "booked";
+      seat.bookingInfo = {
+        lockId,
+        customerName: customerName || "Anonymous",
+        bookedAt: Date.now()
+      };
+      seat.lockId = null;
+      seat.lockExpiresAt = null;
+      return res.status(200).json({ message: "Booking confirmed", seatId, bookingInfo: seat.bookingInfo });
+    }
+
+    if (seat.status === "booked") {
+      return res.status(409).json({ message: "Seat already booked", seatId, bookingInfo: seat.bookingInfo });
+    }
+  }).catch(err => {
+    console.error("Mutex error on confirm:", err);
+    res.status(500).json({ message: "Internal error" });
+  });
+});
+
+// POST /seats/:id/release  -> release a hold before expiry (requires lockId)
+app.post("/seats/:id/release", async (req, res) => {
+  const seatId = req.params.id;
+  const { lockId } = req.body;
+  if (!lockId) return res.status(400).json({ message: "lockId is required" });
+
+  const seat = seats.get(seatId);
+  if (!seat) return res.status(404).json({ message: "Seat not found" });
+
+  const mutex = seatMutexes.get(seatId);
+
+  await mutex.runExclusive(async () => {
+    if (seat.status === "held" && seat.lockId === lockId) {
+      seat.status = "available";
+      seat.lockId = null;
+      seat.lockExpiresAt = null;
+      return res.status(200).json({ message: "Hold released", seatId });
+    }
+    return res.status(409).json({ message: "No matching hold to release", seatId });
+  }).catch(err => {
+    console.error("Mutex error on release:", err);
+    res.status(500).json({ message: "Internal error" });
+  });
+});
+
+// GET /seats/:id/status (convenience): returns status and remaining TTL if held
+app.get("/seats/:id/status", (req, res) => {
+  const seat = seats.get(req.params.id);
+  if (!seat) return res.status(404).json({ message: "Seat not found" });
+  let remaining = null;
+  if (seat.status === "held") {
+    remaining = Math.max(0, seat.lockExpiresAt - Date.now());
+  }
+  res.json({
+    id: seat.id,
+    status: seat.status,
+    remainingMs: remaining,
+    bookingInfo: seat.bookingInfo
+  });
+});
+
+app.listen(PORT, () => {
+  console.log(`Ticket booking API running on http://localhost:${PORT}`);
+});
